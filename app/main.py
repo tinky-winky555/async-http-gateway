@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.config import Settings
-from app.log import log_event
+from app.log import RequestIdMiddleware, log_event
 from app.models import ErrorResponse
 from app.routes import router
 from app.upstream import UpstreamError, create_upstream_client
@@ -36,6 +36,7 @@ def create_app(
 
     app = FastAPI(title="async-http-gateway", lifespan=open_shared_client)
     app.add_exception_handler(UpstreamError, respond_with_upstream_error)
+    app.add_middleware(RequestIdMiddleware)
     app.include_router(router)
     return app
 

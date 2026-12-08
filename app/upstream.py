@@ -4,6 +4,7 @@ import httpx
 from fastapi import Request, status
 
 from app.config import Settings
+from app.log import REQUEST_ID_HEADER, request_id_var
 
 CONNECT_RETRIES = 2
 
@@ -21,6 +22,10 @@ class UpstreamError(Exception):
         self.log_fields = log_fields
 
 
+async def add_request_id_header(upstream_request: httpx.Request) -> None:
+    upstream_request.headers[REQUEST_ID_HEADER] = request_id_var.get()
+
+
 def create_upstream_client(
     settings: Settings, transport: httpx.AsyncBaseTransport | None = None
 ) -> httpx.AsyncClient:
@@ -34,7 +39,10 @@ def create_upstream_client(
     # httpx retries only failed connects, so this is safe for POST too.
     upstream_transport = transport or httpx.AsyncHTTPTransport(retries=CONNECT_RETRIES)
     return httpx.AsyncClient(
-        base_url=settings.upstream_base_url, timeout=timeout, transport=upstream_transport
+        base_url=settings.upstream_base_url,
+        timeout=timeout,
+        transport=upstream_transport,
+        event_hooks={"request": [add_request_id_header]},
     )
 
 

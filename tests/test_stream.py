@@ -1,15 +1,14 @@
 """Streaming through a live gateway server."""
 
 import asyncio
-import logging
+import re
 from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 import pytest
 import respx
 from fastapi import status
-
-from app.log import LOGGER_NAME
 
 pytestmark = pytest.mark.anyio
 
@@ -17,6 +16,7 @@ STREAM_BYTE_COUNT = 1024
 FIRST_CHUNK = b"first chunk"
 FIRST_CHUNK_TIMEOUT_SECONDS = 2.0
 UPSTREAM_CLOSE_TIMEOUT_SECONDS = 2.0
+GENERATED_REQUEST_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 
 
 class BlockingUpstreamStream(httpx.AsyncByteStream):
@@ -65,7 +65,9 @@ async def test_stream_sends_first_chunk_before_upstream_finishes(
 
 
 async def test_upstream_failure_mid_stream_aborts_client_connection(
-    live_gateway_url: str, upstream_router: respx.Router, caplog: pytest.LogCaptureFixture
+    live_gateway_url: str,
+    upstream_router: respx.Router,
+    gateway_log_entries: list[dict[str, Any]],
 ) -> None:
     upstream_stream = BlockingUpstreamStream(fails_after_first_chunk=True)
     mock_upstream_stream(upstream_router, upstream_stream)
@@ -76,18 +78,17 @@ async def test_upstream_failure_mid_stream_aborts_client_connection(
 
     async with asyncio.timeout(UPSTREAM_CLOSE_TIMEOUT_SECONDS):
         await upstream_stream.closed.wait()
-    stream_error_records = [
-        record
-        for record in caplog.records
-        if getattr(record, "event", None) == "upstream_stream_error"
+    stream_error_entries = [
+        entry for entry in gateway_log_entries if entry["event"] == "upstream_stream_error"
     ]
-    assert [record.levelno for record in stream_error_records] == [logging.WARNING]
+    assert [entry["level"] for entry in stream_error_entries] == ["WARNING"]
 
 
 async def test_client_disconnect_closes_upstream(
-    live_gateway_url: str, upstream_router: respx.Router, caplog: pytest.LogCaptureFixture
+    live_gateway_url: str,
+    upstream_router: respx.Router,
+    gateway_log_entries: list[dict[str, Any]],
 ) -> None:
-    caplog.set_level(logging.INFO, logger=LOGGER_NAME)
     upstream_stream = BlockingUpstreamStream()
     mock_upstream_stream(upstream_router, upstream_stream)
 
@@ -97,4 +98,7 @@ async def test_client_disconnect_closes_upstream(
 
     async with asyncio.timeout(UPSTREAM_CLOSE_TIMEOUT_SECONDS):
         await upstream_stream.closed.wait()
-    assert "client_disconnected" in [getattr(record, "event", None) for record in caplog.records]
+    (disconnect_entry,) = [
+        entry for entry in gateway_log_entries if entry["event"] == "client_disconnected"
+    ]
+    assert GENERATED_REQUEST_ID_PATTERN.fullmatch(disconnect_entry["request_id"])

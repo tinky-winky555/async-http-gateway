@@ -1,7 +1,10 @@
 """Gateway endpoints against a mocked upstream."""
 
+import asyncio
 import json
 import logging
+import re
+from typing import Any
 
 import httpx
 import pytest
@@ -16,10 +19,15 @@ from app.config import (
     DEFAULT_WRITE_TIMEOUT_SECONDS,
     Settings,
 )
+from app.log import MAX_REQUEST_ID_LENGTH, NO_REQUEST_ID, REQUEST_ID_HEADER, JsonFormatter
 
 pytestmark = pytest.mark.anyio
 
 CLIENT_ORIGIN = "203.0.113.7"
+CLIENT_REQUEST_ID = "client-id-1"
+GENERATED_REQUEST_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
+CONCURRENT_REQUEST_COUNT = 2
+CONCURRENT_REQUESTS_TIMEOUT_SECONDS = 2.0
 
 SETTINGS_ENV_NAMES = (
     "UPSTREAM_URL",
@@ -140,15 +148,16 @@ async def test_upstream_json_array_returns_502(
 async def test_upstream_error_status_is_logged(
     gateway_client: httpx.AsyncClient,
     upstream_router: respx.Router,
-    caplog: pytest.LogCaptureFixture,
+    gateway_log_entries: list[dict[str, Any]],
 ) -> None:
     upstream_router.get("/get").respond(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     await gateway_client.get("/get")
 
-    warning_records = [record for record in caplog.records if record.levelno == logging.WARNING]
-    assert [record.event for record in warning_records] == ["upstream_error_status"]
-    assert warning_records[0].fields["upstream_status"] == status.HTTP_500_INTERNAL_SERVER_ERROR
+    warning_entries = [entry for entry in gateway_log_entries if entry["level"] == "WARNING"]
+    assert [entry["event"] for entry in warning_entries] == ["upstream_error_status"]
+    (error_entry,) = warning_entries
+    assert error_entry["upstream_status"] == status.HTTP_500_INTERNAL_SERVER_ERROR
 
 
 async def test_get_forwards_repeated_query_params_and_adds_patched(
@@ -291,3 +300,106 @@ async def test_stream_upstream_error_status_returns_502(
     gateway_response = await gateway_client.get("/stream/10")
 
     assert_detail_only_error(gateway_response, status.HTTP_502_BAD_GATEWAY, "upstream error")
+
+
+async def test_request_id_from_client_is_echoed_and_forwarded(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_route = upstream_router.get("/get").respond(json={})
+
+    gateway_response = await gateway_client.get(
+        "/get", headers={REQUEST_ID_HEADER: CLIENT_REQUEST_ID}
+    )
+
+    assert gateway_response.headers[REQUEST_ID_HEADER] == CLIENT_REQUEST_ID
+    assert upstream_route.calls.last.request.headers[REQUEST_ID_HEADER] == CLIENT_REQUEST_ID
+
+
+async def test_missing_request_id_is_generated_and_forwarded(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_route = upstream_router.get("/get").respond(json={})
+
+    gateway_response = await gateway_client.get("/get")
+
+    generated_request_id = gateway_response.headers[REQUEST_ID_HEADER]
+    assert GENERATED_REQUEST_ID_PATTERN.fullmatch(generated_request_id)
+    assert upstream_route.calls.last.request.headers[REQUEST_ID_HEADER] == generated_request_id
+
+
+async def test_too_long_request_id_is_replaced(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/get").respond(json={})
+    too_long_request_id = "x" * (MAX_REQUEST_ID_LENGTH + 1)
+
+    gateway_response = await gateway_client.get(
+        "/get", headers={REQUEST_ID_HEADER: too_long_request_id}
+    )
+
+    assert GENERATED_REQUEST_ID_PATTERN.fullmatch(gateway_response.headers[REQUEST_ID_HEADER])
+
+
+async def test_access_record_has_request_id_and_status(
+    gateway_client: httpx.AsyncClient,
+    upstream_router: respx.Router,
+    gateway_log_entries: list[dict[str, Any]],
+) -> None:
+    upstream_router.get("/get").respond(json={})
+
+    await gateway_client.get("/get", headers={REQUEST_ID_HEADER: CLIENT_REQUEST_ID})
+
+    (access_entry,) = [entry for entry in gateway_log_entries if entry["event"] == "request"]
+    assert access_entry["method"] == "GET"
+    assert access_entry["path"] == "/get"
+    assert access_entry["status"] == status.HTTP_200_OK
+    assert isinstance(access_entry["duration_ms"], float)
+    assert access_entry["request_id"] == CLIENT_REQUEST_ID
+
+
+async def test_concurrent_requests_keep_their_own_request_id(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    arrived_request_ids: list[str] = []
+    all_requests_arrived = asyncio.Event()
+
+    async def answer_after_all_requests_arrive(upstream_request: httpx.Request) -> httpx.Response:
+        arrived_request_ids.append(upstream_request.headers[REQUEST_ID_HEADER])
+        if len(arrived_request_ids) == CONCURRENT_REQUEST_COUNT:
+            all_requests_arrived.set()
+        await all_requests_arrived.wait()
+        seen_request_id = upstream_request.headers[REQUEST_ID_HEADER]
+        return httpx.Response(status.HTTP_200_OK, json={"seen_request_id": seen_request_id})
+
+    upstream_router.get("/get").mock(side_effect=answer_after_all_requests_arrive)
+
+    async with asyncio.timeout(CONCURRENT_REQUESTS_TIMEOUT_SECONDS):
+        first_response, second_response = await asyncio.gather(
+            gateway_client.get("/get", headers={REQUEST_ID_HEADER: "first"}),
+            gateway_client.get("/get", headers={REQUEST_ID_HEADER: "second"}),
+        )
+
+    assert first_response.json()["seen_request_id"] == "first"
+    assert first_response.headers[REQUEST_ID_HEADER] == "first"
+    assert second_response.json()["seen_request_id"] == "second"
+    assert second_response.headers[REQUEST_ID_HEADER] == "second"
+
+
+def test_json_formatter_writes_required_fields() -> None:
+    log_record = logging.makeLogRecord(
+        {
+            "levelname": "WARNING",
+            "levelno": logging.WARNING,
+            "msg": "upstream_timeout",
+            "event": "upstream_timeout",
+            "fields": {"url": "http://upstream.test/get"},
+        }
+    )
+
+    log_entry = json.loads(JsonFormatter().format(log_record))
+
+    assert set(log_entry) == {"ts", "level", "event", "request_id", "url"}
+    assert log_entry["level"] == "WARNING"
+    assert log_entry["event"] == "upstream_timeout"
+    assert log_entry["request_id"] == NO_REQUEST_ID
+    assert log_entry["url"] == "http://upstream.test/get"

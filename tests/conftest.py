@@ -1,8 +1,11 @@
 """Mocked upstream and gateway fixtures."""
 
 import asyncio
+import json
+import logging
 import socket
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from typing import Any
 
 import httpx
 import pytest
@@ -11,6 +14,7 @@ import uvicorn
 from fastapi import FastAPI
 
 from app.config import Settings
+from app.log import LOGGER_NAME, JsonFormatter
 from app.main import create_app
 
 UPSTREAM_TEST_URL = "http://upstream.test"
@@ -63,3 +67,24 @@ async def live_gateway_url(gateway_app: FastAPI) -> AsyncIterator[str]:
     yield f"http://{LOCALHOST}:{bound_port}"
     server.should_exit = True
     await serve_task
+
+
+class JsonEntryCollector(logging.Handler):
+    """Keeps gateway records as the dicts the JSON formatter writes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFormatter(JsonFormatter())
+        self.entries: list[dict[str, Any]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.entries.append(json.loads(self.format(record)))
+
+
+@pytest.fixture
+def gateway_log_entries() -> Iterator[list[dict[str, Any]]]:
+    collector = JsonEntryCollector()
+    gateway_logger = logging.getLogger(LOGGER_NAME)
+    gateway_logger.addHandler(collector)
+    yield collector.entries
+    gateway_logger.removeHandler(collector)
