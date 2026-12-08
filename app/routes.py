@@ -1,11 +1,13 @@
 """Gateway endpoints."""
 
 import json
+import re
 from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse
 
 from app.models import PatchedGet, PostEcho
 from app.upstream import (
@@ -18,6 +20,8 @@ from app.upstream import (
 router = APIRouter()
 
 UpstreamClient = Annotated[httpx.AsyncClient, Depends(get_upstream_client)]
+
+WORD_SO_PATTERN = re.compile(r"\bso\b", re.IGNORECASE)
 
 JSON_BODY_OPENAPI = {
     "requestBody": {"required": True, "content": {"application/json": {"schema": {}}}}
@@ -67,3 +71,16 @@ async def echo_posted_json(
         raise build_unexpected_shape_error(upstream_response)
     # httpbin echoes JSON bodies under "json", not "form".
     return PostEcho(form=upstream_json["json"], origin=upstream_json["origin"])
+
+
+def wrap_word_so(match: re.Match[str]) -> str:
+    return f"#{match.group(0)}#"
+
+
+@router.get("/html", response_class=HTMLResponse)
+async def get_html_with_marked_so(client: UpstreamClient) -> HTMLResponse:
+    """Fetch upstream /html and wrap each word so."""
+    upstream_request = client.build_request("GET", "/html")
+    upstream_response = await send_upstream_request(client, upstream_request)
+    marked_html = WORD_SO_PATTERN.sub(wrap_word_so, upstream_response.text)
+    return HTMLResponse(marked_html)

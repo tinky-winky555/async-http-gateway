@@ -237,3 +237,15 @@ async def test_post_upstream_answer_without_json_field_returns_502(
     assert_detail_only_error(
         gateway_response, status.HTTP_502_BAD_GATEWAY, "upstream returned unexpected JSON shape"
     )
+
+
+async def test_html_wraps_whole_word_so_keeping_case(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/html").respond(html="<p>so So also soul, so.</p>")
+
+    gateway_response = await gateway_client.get("/html")
+
+    assert gateway_response.status_code == status.HTTP_200_OK
+    assert gateway_response.text == "<p>#so# #So# also soul, #so#.</p>"
+    assert gateway_response.headers["content-type"] == "text/html; charset=utf-8"
