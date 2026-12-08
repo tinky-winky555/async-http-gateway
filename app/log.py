@@ -15,8 +15,6 @@ LOGGER_NAME = "gateway"
 REQUEST_ID_HEADER = "X-Request-ID"
 MAX_REQUEST_ID_LENGTH = 128
 NO_REQUEST_ID = "-"
-MILLISECONDS_PER_SECOND = 1000
-DURATION_DECIMALS = 1
 
 request_id_var: ContextVar[str] = ContextVar("request_id", default=NO_REQUEST_ID)
 
@@ -73,7 +71,7 @@ def choose_request_id(client_request_id: str | None) -> str:
 
 def measure_duration_ms(started_at: float) -> float:
     elapsed_seconds = time.perf_counter() - started_at
-    return round(elapsed_seconds * MILLISECONDS_PER_SECOND, DURATION_DECIMALS)
+    return round(elapsed_seconds * 1000, 1)
 
 
 class RequestIdMiddleware:
