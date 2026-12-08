@@ -1,7 +1,11 @@
 """Gateway endpoints against a mocked upstream."""
 
+import logging
+
+import httpx
 import pytest
-from fastapi import FastAPI
+import respx
+from fastapi import FastAPI, status
 from pydantic import ValidationError
 
 from app.config import (
@@ -47,3 +51,122 @@ async def test_shared_client_is_closed_after_shutdown(gateway_app: FastAPI) -> N
         assert not shared_client.is_closed
 
     assert shared_client.is_closed
+
+
+def assert_detail_only_error(
+    gateway_response: httpx.Response, expected_status: int, expected_detail: str
+) -> None:
+    assert gateway_response.status_code == expected_status
+    assert gateway_response.json() == {"detail": expected_detail}
+
+
+async def test_upstream_connect_error_returns_502(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/get").mock(side_effect=httpx.ConnectError)
+
+    gateway_response = await gateway_client.get("/get")
+
+    assert_detail_only_error(gateway_response, status.HTTP_502_BAD_GATEWAY, "upstream unavailable")
+
+
+async def test_upstream_read_timeout_returns_504(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/get").mock(side_effect=httpx.ReadTimeout)
+
+    gateway_response = await gateway_client.get("/get")
+
+    assert_detail_only_error(gateway_response, status.HTTP_504_GATEWAY_TIMEOUT, "upstream timeout")
+
+
+async def test_upstream_decoding_error_returns_502(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/get").mock(side_effect=httpx.DecodingError)
+
+    gateway_response = await gateway_client.get("/get")
+
+    assert_detail_only_error(gateway_response, status.HTTP_502_BAD_GATEWAY, "upstream unavailable")
+
+
+async def test_upstream_server_error_returns_502(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/get").respond(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    gateway_response = await gateway_client.get("/get")
+
+    assert_detail_only_error(gateway_response, status.HTTP_502_BAD_GATEWAY, "upstream error")
+
+
+async def test_upstream_not_found_returns_502(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/get").respond(status_code=status.HTTP_404_NOT_FOUND)
+
+    gateway_response = await gateway_client.get("/get")
+
+    assert_detail_only_error(gateway_response, status.HTTP_502_BAD_GATEWAY, "upstream error")
+
+
+async def test_upstream_invalid_json_returns_502(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/get").respond(text="not json")
+
+    gateway_response = await gateway_client.get("/get")
+
+    assert_detail_only_error(
+        gateway_response, status.HTTP_502_BAD_GATEWAY, "upstream returned invalid JSON"
+    )
+
+
+async def test_upstream_json_array_returns_502(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/get").respond(json=[1, 2])
+
+    gateway_response = await gateway_client.get("/get")
+
+    assert_detail_only_error(
+        gateway_response, status.HTTP_502_BAD_GATEWAY, "upstream returned unexpected JSON shape"
+    )
+
+
+async def test_upstream_error_status_is_logged(
+    gateway_client: httpx.AsyncClient,
+    upstream_router: respx.Router,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    upstream_router.get("/get").respond(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    await gateway_client.get("/get")
+
+    warning_records = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert [record.event for record in warning_records] == ["upstream_error_status"]
+    assert warning_records[0].fields["upstream_status"] == status.HTTP_500_INTERNAL_SERVER_ERROR
+
+
+async def test_get_forwards_repeated_query_params_and_adds_patched(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_json = {"args": {"foo": ["1", "2"]}}
+    upstream_route = upstream_router.get("/get").respond(json=upstream_json)
+
+    gateway_response = await gateway_client.get("/get", params=[("foo", "1"), ("foo", "2")])
+
+    assert gateway_response.status_code == status.HTTP_200_OK
+    assert upstream_route.calls.last.request.url.params.get_list("foo") == ["1", "2"]
+    assert gateway_response.json() == {**upstream_json, "patched": True}
+
+
+async def test_get_overwrites_existing_patched_field(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/get").respond(json={"patched": "no"})
+
+    gateway_response = await gateway_client.get("/get")
+
+    assert gateway_response.status_code == status.HTTP_200_OK
+    assert gateway_response.json() == {"patched": True}
