@@ -1,11 +1,13 @@
 """Gateway endpoints."""
 
+import json
 from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, Request
+from fastapi.exceptions import RequestValidationError
 
-from app.models import PatchedGet
+from app.models import PatchedGet, PostEcho
 from app.upstream import (
     build_unexpected_shape_error,
     get_upstream_client,
@@ -16,6 +18,10 @@ from app.upstream import (
 router = APIRouter()
 
 UpstreamClient = Annotated[httpx.AsyncClient, Depends(get_upstream_client)]
+
+JSON_BODY_OPENAPI = {
+    "requestBody": {"required": True, "content": {"application/json": {"schema": {}}}}
+}
 
 
 @router.get("/get", response_model=PatchedGet)
@@ -29,3 +35,35 @@ async def get_patched_upstream_json(request: Request, client: UpstreamClient) ->
     if not isinstance(upstream_json, dict):
         raise build_unexpected_shape_error(upstream_response)
     return PatchedGet.model_validate(upstream_json | {"patched": True})
+
+
+async def read_json_body(request: Request) -> object:
+    """Parse the raw body as JSON, else 422."""
+    # Ignore Content-Type: curl -d sends form-urlencoded.
+    raw_body = await request.body()
+    try:
+        return json.loads(raw_body)
+    except ValueError as error:
+        raise RequestValidationError(
+            [{"type": "json_invalid", "loc": ("body",), "msg": "Request body is not valid JSON"}]
+        ) from error
+
+
+def has_echo_fields(upstream_json: object) -> bool:
+    if not isinstance(upstream_json, dict):
+        return False
+    return "json" in upstream_json and isinstance(upstream_json.get("origin"), str)
+
+
+@router.post("/post", response_model=PostEcho, openapi_extra=JSON_BODY_OPENAPI)
+async def echo_posted_json(
+    request_json: Annotated[object, Depends(read_json_body)], client: UpstreamClient
+) -> PostEcho:
+    """Post the JSON upstream and echo it back."""
+    upstream_request = client.build_request("POST", "/post", json=request_json)
+    upstream_response = await send_upstream_request(client, upstream_request)
+    upstream_json = parse_upstream_json(upstream_response)
+    if not has_echo_fields(upstream_json):
+        raise build_unexpected_shape_error(upstream_response)
+    # httpbin echoes JSON bodies under "json", not "form".
+    return PostEcho(form=upstream_json["json"], origin=upstream_json["origin"])

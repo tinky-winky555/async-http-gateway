@@ -1,5 +1,6 @@
 """Gateway endpoints against a mocked upstream."""
 
+import json
 import logging
 
 import httpx
@@ -17,6 +18,8 @@ from app.config import (
 )
 
 pytestmark = pytest.mark.anyio
+
+CLIENT_ORIGIN = "203.0.113.7"
 
 SETTINGS_ENV_NAMES = (
     "UPSTREAM_URL",
@@ -170,3 +173,67 @@ async def test_get_overwrites_existing_patched_field(
 
     assert gateway_response.status_code == status.HTTP_200_OK
     assert gateway_response.json() == {"patched": True}
+
+
+async def test_post_echoes_json_body_as_form(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    request_json = {"a": [1, {"b": 2}]}
+    upstream_route = upstream_router.post("/post").respond(
+        json={"json": request_json, "form": {}, "origin": CLIENT_ORIGIN}
+    )
+
+    gateway_response = await gateway_client.post("/post", json=request_json)
+
+    assert gateway_response.status_code == status.HTTP_200_OK
+    assert json.loads(upstream_route.calls.last.request.content) == request_json
+    assert gateway_response.json() == {"form": request_json, "origin": CLIENT_ORIGIN}
+
+
+async def test_post_accepts_json_sent_with_form_content_type(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.post("/post").respond(json={"json": {"a": 1}, "origin": CLIENT_ORIGIN})
+
+    gateway_response = await gateway_client.post(
+        "/post",
+        content=b'{"a": 1}',
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+
+    assert gateway_response.status_code == status.HTTP_200_OK
+
+
+async def test_post_accepts_json_scalar_body(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.post("/post").respond(json={"json": 5, "origin": CLIENT_ORIGIN})
+
+    gateway_response = await gateway_client.post("/post", content=b"5")
+
+    assert gateway_response.status_code == status.HTTP_200_OK
+    assert gateway_response.json()["form"] == 5
+
+
+@pytest.mark.parametrize("raw_body", [b"", b"not json", b"{"])
+async def test_post_rejects_body_that_is_not_json(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router, raw_body: bytes
+) -> None:
+    upstream_route = upstream_router.post("/post")
+
+    gateway_response = await gateway_client.post("/post", content=raw_body)
+
+    assert gateway_response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert not upstream_route.called
+
+
+async def test_post_upstream_answer_without_json_field_returns_502(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.post("/post").respond(json={"origin": CLIENT_ORIGIN})
+
+    gateway_response = await gateway_client.post("/post", json={"a": 1})
+
+    assert_detail_only_error(
+        gateway_response, status.HTTP_502_BAD_GATEWAY, "upstream returned unexpected JSON shape"
+    )

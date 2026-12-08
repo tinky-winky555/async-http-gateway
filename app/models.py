@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, JsonValue
 
 
 class PatchedGet(BaseModel):
@@ -17,3 +17,10 @@ class ErrorResponse(BaseModel):
     """Body of 502 and 504 answers."""
 
     detail: str
+
+
+class PostEcho(BaseModel):
+    """Client JSON echoed by upstream, plus origin."""
+
+    form: JsonValue
+    origin: str
