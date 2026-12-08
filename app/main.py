@@ -30,8 +30,8 @@ def create_app(
 
     @asynccontextmanager
     async def open_shared_client(app: FastAPI) -> AsyncIterator[None]:
-        async with create_upstream_client(gateway_settings, transport) as client:
-            app.state.client = client
+        async with create_upstream_client(gateway_settings, transport) as upstream_client:
+            app.state.client = upstream_client
             yield
 
     app = FastAPI(title="async-http-gateway", lifespan=open_shared_client)

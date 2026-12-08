@@ -43,13 +43,13 @@ def get_upstream_client(request: Request) -> httpx.AsyncClient:
 
 
 async def send_upstream_request(
-    client: httpx.AsyncClient, upstream_request: httpx.Request, *, stream: bool = False
+    upstream_client: httpx.AsyncClient, upstream_request: httpx.Request, *, stream: bool = False
 ) -> httpx.Response:
     """Send upstream; map failures to UpstreamError."""
     upstream_url = str(upstream_request.url)
     # TimeoutException is a RequestError, so it must come first.
     try:
-        upstream_response = await client.send(upstream_request, stream=stream)
+        upstream_response = await upstream_client.send(upstream_request, stream=stream)
     except httpx.TimeoutException as error:
         raise UpstreamError(
             status.HTTP_504_GATEWAY_TIMEOUT,

@@ -37,5 +37,5 @@ async def gateway_client(gateway_app: FastAPI) -> AsyncIterator[httpx.AsyncClien
         gateway_transport = httpx.ASGITransport(app=gateway_app)
         async with httpx.AsyncClient(
             transport=gateway_transport, base_url=GATEWAY_TEST_URL
-        ) as client:
-            yield client
+        ) as test_client:
+            yield test_client

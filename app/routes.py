@@ -29,12 +29,14 @@ JSON_BODY_OPENAPI = {
 
 
 @router.get("/get", response_model=PatchedGet)
-async def get_patched_upstream_json(request: Request, client: UpstreamClient) -> PatchedGet:
+async def get_patched_upstream_json(
+    request: Request, upstream_client: UpstreamClient
+) -> PatchedGet:
     """Proxy /get with query params and add patched."""
     # Keep repeated keys (foo=1&foo=2).
     query_params = request.query_params.multi_items()
-    upstream_request = client.build_request("GET", "/get", params=query_params)
-    upstream_response = await send_upstream_request(client, upstream_request)
+    upstream_request = upstream_client.build_request("GET", "/get", params=query_params)
+    upstream_response = await send_upstream_request(upstream_client, upstream_request)
     upstream_json = parse_upstream_json(upstream_response)
     if not isinstance(upstream_json, dict):
         raise build_unexpected_shape_error(upstream_response)
@@ -61,11 +63,11 @@ def has_echo_fields(upstream_json: object) -> bool:
 
 @router.post("/post", response_model=PostEcho, openapi_extra=JSON_BODY_OPENAPI)
 async def echo_posted_json(
-    request_json: Annotated[object, Depends(read_json_body)], client: UpstreamClient
+    request_json: Annotated[object, Depends(read_json_body)], upstream_client: UpstreamClient
 ) -> PostEcho:
     """Post the JSON upstream and echo it back."""
-    upstream_request = client.build_request("POST", "/post", json=request_json)
-    upstream_response = await send_upstream_request(client, upstream_request)
+    upstream_request = upstream_client.build_request("POST", "/post", json=request_json)
+    upstream_response = await send_upstream_request(upstream_client, upstream_request)
     upstream_json = parse_upstream_json(upstream_response)
     if not has_echo_fields(upstream_json):
         raise build_unexpected_shape_error(upstream_response)
@@ -78,9 +80,9 @@ def wrap_word_so(match: re.Match[str]) -> str:
 
 
 @router.get("/html", response_class=HTMLResponse)
-async def get_html_with_marked_so(client: UpstreamClient) -> HTMLResponse:
+async def get_html_with_marked_so(upstream_client: UpstreamClient) -> HTMLResponse:
     """Fetch upstream /html and wrap each word so."""
-    upstream_request = client.build_request("GET", "/html")
-    upstream_response = await send_upstream_request(client, upstream_request)
+    upstream_request = upstream_client.build_request("GET", "/html")
+    upstream_response = await send_upstream_request(upstream_client, upstream_request)
     marked_html = WORD_SO_PATTERN.sub(wrap_word_so, upstream_response.text)
     return HTMLResponse(marked_html)
