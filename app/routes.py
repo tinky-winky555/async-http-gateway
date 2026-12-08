@@ -1,14 +1,17 @@
 """Gateway endpoints."""
 
 import json
+import logging
 import re
+from collections.abc import AsyncIterator
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Path, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 
+from app.log import log_event
 from app.models import PatchedGet, PostEcho
 from app.upstream import (
     build_unexpected_shape_error,
@@ -22,6 +25,11 @@ router = APIRouter()
 UpstreamClient = Annotated[httpx.AsyncClient, Depends(get_upstream_client)]
 
 WORD_SO_PATTERN = re.compile(r"\bso\b", re.IGNORECASE)
+
+MIN_STREAM_BYTES = 1
+MAX_STREAM_BYTES = 1_048_576
+
+StreamByteCount = Annotated[int, Path(ge=MIN_STREAM_BYTES, le=MAX_STREAM_BYTES)]
 
 JSON_BODY_OPENAPI = {
     "requestBody": {"required": True, "content": {"application/json": {"schema": {}}}}
@@ -86,3 +94,32 @@ async def get_html_with_marked_so(upstream_client: UpstreamClient) -> HTMLRespon
     upstream_response = await send_upstream_request(upstream_client, upstream_request)
     marked_html = WORD_SO_PATTERN.sub(wrap_word_so, upstream_response.text)
     return HTMLResponse(marked_html)
+
+
+async def relay_chunks(upstream_response: httpx.Response) -> AsyncIterator[bytes]:
+    """Yield upstream chunks; always close upstream."""
+    try:
+        async for chunk in upstream_response.aiter_bytes():
+            yield chunk
+    except httpx.HTTPError as error:
+        # Re-raise so the client sees an aborted stream, not a truncated one.
+        log_event(
+            "upstream_stream_error",
+            level=logging.WARNING,
+            url=str(upstream_response.url),
+            error_type=type(error).__name__,
+        )
+        raise
+    finally:
+        await upstream_response.aclose()
+
+
+@router.get("/stream/{n}", response_class=StreamingResponse)
+async def stream_upstream_bytes(
+    n: StreamByteCount, upstream_client: UpstreamClient
+) -> StreamingResponse:
+    """Relay upstream /stream-bytes unbuffered; n is the number of bytes to stream."""
+    upstream_request = upstream_client.build_request("GET", f"/stream-bytes/{n}")
+    # Open upstream first: once streaming starts, 200 is already sent.
+    upstream_response = await send_upstream_request(upstream_client, upstream_request, stream=True)
+    return StreamingResponse(relay_chunks(upstream_response), media_type="application/octet-stream")

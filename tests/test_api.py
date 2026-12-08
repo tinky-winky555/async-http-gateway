@@ -249,3 +249,45 @@ async def test_html_wraps_whole_word_so_keeping_case(
     assert gateway_response.status_code == status.HTTP_200_OK
     assert gateway_response.text == "<p>#so# #So# also soul, #so#.</p>"
     assert gateway_response.headers["content-type"] == "text/html; charset=utf-8"
+
+
+@pytest.mark.parametrize("invalid_byte_count", ["0", "-1", "1048577", "abc"])
+async def test_stream_rejects_invalid_byte_count(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router, invalid_byte_count: str
+) -> None:
+    gateway_response = await gateway_client.get(f"/stream/{invalid_byte_count}")
+
+    assert gateway_response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert not upstream_router.calls
+
+
+async def test_stream_accepts_largest_byte_count(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/stream-bytes/1048576").respond(content=b"abc")
+
+    gateway_response = await gateway_client.get("/stream/1048576")
+
+    assert gateway_response.status_code == status.HTTP_200_OK
+    assert gateway_response.content == b"abc"
+    assert gateway_response.headers["content-type"] == "application/octet-stream"
+
+
+async def test_stream_upstream_unavailable_returns_502(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/stream-bytes/10").mock(side_effect=httpx.ConnectError)
+
+    gateway_response = await gateway_client.get("/stream/10")
+
+    assert_detail_only_error(gateway_response, status.HTTP_502_BAD_GATEWAY, "upstream unavailable")
+
+
+async def test_stream_upstream_error_status_returns_502(
+    gateway_client: httpx.AsyncClient, upstream_router: respx.Router
+) -> None:
+    upstream_router.get("/stream-bytes/10").respond(status_code=status.HTTP_400_BAD_REQUEST)
+
+    gateway_response = await gateway_client.get("/stream/10")
+
+    assert_detail_only_error(gateway_response, status.HTTP_502_BAD_GATEWAY, "upstream error")
