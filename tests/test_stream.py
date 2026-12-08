@@ -9,6 +9,8 @@ import pytest
 import respx
 from fastapi import status
 
+from app.log import LOGGER_NAME
+
 pytestmark = pytest.mark.anyio
 
 STREAM_BYTE_COUNT = 1024
@@ -80,3 +82,19 @@ async def test_upstream_failure_mid_stream_aborts_client_connection(
         if getattr(record, "event", None) == "upstream_stream_error"
     ]
     assert [record.levelno for record in stream_error_records] == [logging.WARNING]
+
+
+async def test_client_disconnect_closes_upstream(
+    live_gateway_url: str, upstream_router: respx.Router, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+    upstream_stream = BlockingUpstreamStream()
+    mock_upstream_stream(upstream_router, upstream_stream)
+
+    async with httpx.AsyncClient(base_url=live_gateway_url) as test_client:
+        async with test_client.stream("GET", f"/stream/{STREAM_BYTE_COUNT}") as gateway_response:
+            await anext(gateway_response.aiter_raw())
+
+    async with asyncio.timeout(UPSTREAM_CLOSE_TIMEOUT_SECONDS):
+        await upstream_stream.closed.wait()
+    assert "client_disconnected" in [getattr(record, "event", None) for record in caplog.records]

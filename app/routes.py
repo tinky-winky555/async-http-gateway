@@ -1,5 +1,6 @@
 """Gateway endpoints."""
 
+import asyncio
 import json
 import logging
 import re
@@ -101,6 +102,9 @@ async def relay_chunks(upstream_response: httpx.Response) -> AsyncIterator[bytes
     try:
         async for chunk in upstream_response.aiter_bytes():
             yield chunk
+    except asyncio.CancelledError:
+        log_event("client_disconnected", url=str(upstream_response.url))
+        raise
     except httpx.HTTPError as error:
         # Re-raise so the client sees an aborted stream, not a truncated one.
         log_event(
